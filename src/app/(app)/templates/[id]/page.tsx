@@ -25,13 +25,9 @@ type TemplateExercise = {
   target_sets: number;
   rep_min: number;
   rep_max: number;
-
-  // kept for DB compatibility, but not editable in UI anymore
   increment_kg: number;
   start_weight_kg: number | null;
-
   created_at: string;
-  exercises?: Exercise[]; // join returns array
 };
 
 export default function TemplateDetailPage() {
@@ -44,15 +40,22 @@ export default function TemplateDetailPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [template, setTemplate] = useState<Template | null>(null);
+
   const [allExercises, setAllExercises] = useState<Exercise[]>([]);
   const [items, setItems] = useState<TemplateExercise[]>([]);
+
+  const [exercisesById, setExercisesById] = useState<Record<string, Exercise>>(
+    {},
+  );
 
   const [search, setSearch] = useState("");
   const [selectedExerciseId, setSelectedExerciseId] = useState<string>("");
   const [adding, setAdding] = useState(false);
 
-  const [savingId, setSavingId] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+
+  const [dirty, setDirty] = useState(false);
+  const [savingAll, setSavingAll] = useState(false);
 
   const filteredExerciseOptions = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -62,11 +65,13 @@ export default function TemplateDetailPage() {
       .filter((ex) => (q ? ex.name.toLowerCase().includes(q) : true));
   }, [allExercises, search]);
 
-  async function reloadItems(currentTemplateId: string) {
+  async function reloadItems(currentTemplateId: string | null) {
+    if (!currentTemplateId) return;
+
     const itemsRes = await supabase
       .from("template_exercises")
       .select(
-        "id,template_id,exercise_id,sort_order,target_sets,rep_min,rep_max,increment_kg,start_weight_kg,created_at,exercises(id,name,muscle_group)",
+        "id,template_id,exercise_id,sort_order,target_sets,rep_min,rep_max,increment_kg,start_weight_kg,created_at",
       )
       .eq("template_id", currentTemplateId)
       .order("sort_order", { ascending: true })
@@ -77,7 +82,29 @@ export default function TemplateDetailPage() {
       return;
     }
 
-    setItems((itemsRes.data ?? []) as unknown as TemplateExercise[]);
+    const data = (itemsRes.data ?? []) as TemplateExercise[];
+    setItems(data);
+    setDirty(false);
+
+    // build exercisesById map
+    const exerciseIds = Array.from(new Set(data.map((x) => x.exercise_id)));
+    if (exerciseIds.length > 0) {
+      const exRes = await supabase
+        .from("exercises")
+        .select("id,name,muscle_group")
+        .in("id", exerciseIds);
+
+      if (exRes.error) {
+        setError(exRes.error.message);
+        return;
+      }
+
+      const map: Record<string, Exercise> = {};
+      for (const ex of (exRes.data ?? []) as Exercise[]) map[ex.id] = ex;
+      setExercisesById(map);
+    } else {
+      setExercisesById({});
+    }
   }
 
   useEffect(() => {
@@ -107,6 +134,7 @@ export default function TemplateDetailPage() {
       }
       setTemplate(tplRes.data as Template);
 
+      // Load all exercises for dropdown
       const exRes = await supabase
         .from("exercises")
         .select("id,name,muscle_group");
@@ -116,10 +144,11 @@ export default function TemplateDetailPage() {
         return;
       }
 
-      setAllExercises((exRes.data ?? []) as Exercise[]);
-      setSelectedExerciseId(exRes.data?.[0]?.id ?? "");
+      const exData = (exRes.data ?? []) as Exercise[];
+      setAllExercises(exData);
+      setSelectedExerciseId(exData?.[0]?.id ?? "");
 
-      await reloadItems(templateId!);
+      await reloadItems(id);
 
       setLoading(false);
     }
@@ -141,8 +170,6 @@ export default function TemplateDetailPage() {
     const nextSort =
       items.length === 0 ? 0 : Math.max(...items.map((i) => i.sort_order)) + 1;
 
-    // Keep increment_kg/start_weight_kg to satisfy existing schema,
-    // but user doesn't edit them anymore.
     const { error } = await supabase.from("template_exercises").insert({
       template_id: templateId,
       exercise_id: selectedExerciseId,
@@ -166,6 +193,7 @@ export default function TemplateDetailPage() {
 
   async function removeItem(id: string) {
     setError(null);
+
     const { error } = await supabase
       .from("template_exercises")
       .delete()
@@ -177,51 +205,60 @@ export default function TemplateDetailPage() {
     }
 
     setItems((prev) => prev.filter((x) => x.id !== id));
+    setDirty(true);
   }
 
   function updateLocalItem(id: string, patch: Partial<TemplateExercise>) {
     setItems((prev) =>
       prev.map((it) => (it.id === id ? { ...it, ...patch } : it)),
     );
+    setDirty(true);
   }
 
-  async function saveItem(id: string) {
+  async function saveAll() {
     setError(null);
+
     if (!templateId) {
       setError('Missing template id (route param "id").');
       return;
     }
 
-    const current = items.find((x) => x.id === id);
-    if (!current) return;
-
-    if (current.rep_min <= 0 || current.rep_max < current.rep_min) {
-      setError("Rep range invalid. Ensure rep_min > 0 and rep_max >= rep_min.");
-      return;
+    // validate all items
+    for (const it of items) {
+      if (it.target_sets <= 0) {
+        setError("All exercises must have Sets > 0");
+        return;
+      }
+      if (it.rep_min <= 0 || it.rep_max < it.rep_min) {
+        setError(
+          "All exercises must have a valid rep range (rep_min > 0 and rep_max >= rep_min).",
+        );
+        return;
+      }
     }
-    if (current.target_sets <= 0) {
-      setError("target_sets must be > 0");
-      return;
-    }
 
-    setSavingId(id);
+    setSavingAll(true);
 
-    // Only save what user can edit now
-    const { error } = await supabase
+    // bulk upsert: update all rows by id
+    const payload = items.map((it) => ({
+      id: it.id,
+      target_sets: it.target_sets,
+      rep_min: it.rep_min,
+      rep_max: it.rep_max,
+    }));
+
+    const res = await supabase
       .from("template_exercises")
-      .update({
-        target_sets: current.target_sets,
-        rep_min: current.rep_min,
-        rep_max: current.rep_max,
-      })
-      .eq("id", id);
+      .upsert(payload, { onConflict: "id" });
 
-    setSavingId(null);
+    setSavingAll(false);
 
-    if (error) {
-      setError(error.message);
+    if (res.error) {
+      setError(res.error.message);
       return;
     }
+
+    setDirty(false);
   }
 
   async function startWorkout() {
@@ -229,6 +266,11 @@ export default function TemplateDetailPage() {
 
     if (!templateId) {
       setError('Missing template id (route param "id").');
+      return;
+    }
+
+    if (dirty) {
+      setError("You have unsaved changes. Click “Save changes” first.");
       return;
     }
 
@@ -242,7 +284,6 @@ export default function TemplateDetailPage() {
       return;
     }
 
-    // create session (make sure started_at exists)
     const sessionRes = await supabase
       .from("sessions")
       .insert({
@@ -261,7 +302,6 @@ export default function TemplateDetailPage() {
 
     const sessionId = sessionRes.data.id as string;
 
-    // load template_exercises
     const tplItemsRes = await supabase
       .from("template_exercises")
       .select(
@@ -286,7 +326,6 @@ export default function TemplateDetailPage() {
       start_weight_kg: number | null;
     }>;
 
-    // create session_exercises
     const seInsert = tplItems.map((t) => ({
       session_id: sessionId,
       exercise_id: t.exercise_id,
@@ -315,7 +354,6 @@ export default function TemplateDetailPage() {
       start_weight_kg: number | null;
     }>;
 
-    // create session_sets
     const setsToInsert = sessionExercises.flatMap((se) =>
       Array.from({ length: se.target_sets }).map((_, idx) => ({
         session_exercise_id: se.id,
@@ -384,16 +422,30 @@ export default function TemplateDetailPage() {
             ← Back
           </button>
           <h1 className="text-2xl font-semibold mt-2">{template.name}</h1>
+          {dirty ? (
+            <div className="text-xs text-gray-600">Unsaved changes</div>
+          ) : null}
         </div>
 
-        <button
-          className="rounded-md bg-black px-4 py-2 text-white disabled:opacity-50"
-          type="button"
-          disabled={starting || items.length === 0}
-          onClick={startWorkout}
-        >
-          {starting ? "Starting..." : "Start workout"}
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            className="rounded-md border px-4 py-2 disabled:opacity-50"
+            type="button"
+            disabled={!dirty || savingAll}
+            onClick={saveAll}
+          >
+            {savingAll ? "Saving..." : "Save changes"}
+          </button>
+
+          <button
+            className="rounded-md bg-black px-4 py-2 text-white disabled:opacity-50"
+            type="button"
+            disabled={starting || items.length === 0}
+            onClick={startWorkout}
+          >
+            {starting ? "Starting..." : "Start workout"}
+          </button>
+        </div>
       </div>
 
       {/* Add exercise with search */}
@@ -427,12 +479,6 @@ export default function TemplateDetailPage() {
             {adding ? "Adding..." : "Add"}
           </button>
         </form>
-
-        {filteredExerciseOptions.length === 0 ? (
-          <p className="text-sm text-gray-600">
-            No exercises match your search.
-          </p>
-        ) : null}
       </div>
 
       {/* Template exercises list */}
@@ -441,15 +487,13 @@ export default function TemplateDetailPage() {
           <p className="text-gray-600">No exercises yet. Add one above.</p>
         ) : (
           items.map((it) => {
-            const ex = it.exercises?.[0];
+            const ex = exercisesById[it.exercise_id];
 
             return (
               <div key={it.id} className="rounded-md border p-3 space-y-3">
                 <div className="flex items-start justify-between gap-4">
                   <div>
-                    <div className="font-medium">
-                      {ex?.name ?? it.exercise_id}
-                    </div>
+                    <div className="font-medium">{ex?.name ?? "Exercise"}</div>
                     <div className="text-xs text-gray-500">
                       {ex?.muscle_group ?? ""}
                     </div>
@@ -464,7 +508,6 @@ export default function TemplateDetailPage() {
                   </button>
                 </div>
 
-                {/* Only sets + rep range */}
                 <div className="grid grid-cols-2 md:grid-cols-3 gap-3 items-end">
                   <div className="space-y-1">
                     <label className="text-xs text-gray-600">Sets</label>
@@ -510,17 +553,6 @@ export default function TemplateDetailPage() {
                       }
                     />
                   </div>
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    className="rounded-md bg-black px-4 py-2 text-white disabled:opacity-50"
-                    type="button"
-                    disabled={savingId === it.id}
-                    onClick={() => saveItem(it.id)}
-                  >
-                    {savingId === it.id ? "Saving..." : "Save"}
-                  </button>
                 </div>
               </div>
             );

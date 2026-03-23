@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase/client";
 
@@ -10,6 +10,15 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // If already logged in, go straight to app
+  useEffect(() => {
+    async function boot() {
+      const { data } = await supabase.auth.getUser();
+      if (data.user) router.replace("/templates");
+    }
+    boot();
+  }, [router]);
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -21,14 +30,15 @@ export default function LoginPage() {
       password,
     });
 
-    setLoading(false);
-
     if (error) {
+      setLoading(false);
       setError(error.message);
       return;
     }
 
-    router.push("/templates");
+    // Important: refresh so server components (app layout) see the new auth cookies
+    router.replace("/templates");
+    router.refresh();
   }
 
   return (
